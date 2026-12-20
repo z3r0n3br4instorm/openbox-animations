@@ -95,6 +95,7 @@ Autostart (~/.config/openbox/autostart or ~/.config/lxsession/*/autostart):
 """
 
 import argparse
+import fcntl
 import os
 import select
 import shutil
@@ -246,6 +247,53 @@ def workarea():
 
 def client_list():
     return prop(root, NET_CLIENT_LIST) or []
+
+
+_lock_file = None
+
+
+def is_openbox_or_lxde():
+    """Check if running in Openbox or LXDE."""
+    session = (os.environ.get("DESKTOP_SESSION") or "").lower()
+    xdg_desktop = (os.environ.get("XDG_CURRENT_DESKTOP") or "").lower()
+    if any(k in session for k in ("openbox", "lxde")) or any(k in xdg_desktop for k in ("openbox", "lxde")):
+        return True
+
+    net_check = d.intern_atom("_NET_SUPPORTING_WM_CHECK")
+    net_name = d.intern_atom("_NET_WM_NAME")
+    for _ in range(5):
+        try:
+            p = root.get_full_property(net_check, X.AnyPropertyType)
+            if p and p.value:
+                wm_win = d.create_resource_object("window", p.value[0])
+                name_prop = wm_win.get_full_property(net_name, X.AnyPropertyType)
+                if name_prop and name_prop.value:
+                    val = name_prop.value
+                    if isinstance(val, bytes):
+                        val = val.decode("utf-8", errors="ignore")
+                    if "openbox" in val.lower():
+                        return True
+        except Exception:
+            pass
+        time.sleep(0.1)
+
+    return False
+
+
+def acquire_single_instance_lock():
+    """Ensure only one instance runs per display."""
+    global _lock_file
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+    disp = os.environ.get("DISPLAY", ":0").replace(":", "_").replace("/", "_")
+    lock_path = os.path.join(runtime_dir, f"openbox-animations-{disp}.lock")
+    try:
+        _lock_file = open(lock_path, "w")
+        fcntl.flock(_lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _lock_file.write(str(os.getpid()) + "\n")
+        _lock_file.flush()
+        return True
+    except (IOError, OSError):
+        return False
 
 
 def wm_state(win):
@@ -1466,6 +1514,8 @@ def parse_args():
                     help="disable sound effects on open and close")
     ap.add_argument("--no-center", action="store_true",
                     help="don't center new windows in the middle of the screen")
+    ap.add_argument("--force", action="store_true",
+                    help="run even if window manager is not detected as Openbox/LXDE")
     args = ap.parse_args()
 
     VERBOSE = args.verbose
@@ -1486,10 +1536,20 @@ def parse_args():
         HOLD_DURATION = max(0.0, args.hold)
     if args.collapsed_height is not None:
         COLLAPSE_HEIGHT = max(1, args.collapsed_height)
+    return args
 
 
 def main():
-    parse_args()
+    args = parse_args()
+
+    if not args.force and not is_openbox_or_lxde():
+        log("WM/session is not Openbox or LXDE; exiting")
+        return
+
+    if not acquire_single_instance_lock():
+        log("another instance is already running; exiting")
+        return
+
     boot = Boot()
 
     root.change_attributes(event_mask=X.PropertyChangeMask |
